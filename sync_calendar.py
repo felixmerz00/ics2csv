@@ -9,11 +9,14 @@ Flow:
   1. Authenticate to Microsoft Graph (client credentials flow) and pull all
      future events from the target mailbox's calendar.
   2. Load the local state/event_mapping.json file, which maps each Outlook
-     event's stable iCalUId -> { wp_event_id, content_hash }.
+     event's stable iCalUId -> { wp_event_id, content_hash, ends_at, description }.
   3. Diff Outlook events against the mapping:
        - New Outlook events (not in mapping)         -> CREATE in WordPress
        - Existing events whose content hash changed   -> UPDATE in WordPress
-       - Mapping entries with no matching Outlook evt -> DELETE from WordPress
+       - Mapping entries with no matching Outlook evt:
+           - event already over   -> KEEP in WordPress, drop from mapping
+           - event not over yet   -> DELETE from WordPress
+           - end time unknown     -> KEEP both (entry predates ends_at)
   4. Save the updated mapping back to disk.
 
 Every event is processed inside its own try/except so a single bad event
@@ -111,6 +114,15 @@ class OutlookEvent:
         )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
+    def ends_at(self) -> str:
+        """Moment the event is over, as ISO 8601 with UTC offset."""
+        end_dt = datetime.fromisoformat(self.end.split(".")[0])
+        if self.all_day:
+            # `end` is midnight at the start of the last day (inclusive end
+            # date), so the event is over one day later.
+            end_dt += timedelta(days=1)
+        return end_dt.replace(tzinfo=LOCAL_TZ).isoformat()
+
 
 # --------------------------------------------------------------------------
 # Microsoft Graph client
@@ -169,8 +181,9 @@ class GraphClient:
         now = datetime.now(LOCAL_TZ)
         end_window = now + relativedelta(months=months_ahead)
 
-        start_str = now.strftime("%Y-%m-%dT%H:%M:%S")
-        end_str = end_window.strftime("%Y-%m-%dT%H:%M:%S")
+        # Include the UTC offset: Graph interprets offset-less values as UTC.
+        start_str = now.isoformat(timespec="seconds")
+        end_str = end_window.isoformat(timespec="seconds")
 
         url = (
             f"{GRAPH_BASE}/users/{user_id}/calendars/{al_calendar_id}/calendarView"
@@ -422,32 +435,55 @@ def run_sync() -> SyncSummary:
     for uid, event in outlook_events_by_uid.items():
         try:
             new_hash = event.content_hash()
+            ends_at = event.ends_at()
             entry = mapping.get(uid)
 
             if entry is None:
                 wp_id = tec.create_event(event)
-                mapping[uid] = {"wp_event_id": wp_id, "content_hash": new_hash}
+                mapping[uid] = {
+                    "wp_event_id": wp_id,
+                    "content_hash": new_hash,
+                    "ends_at": ends_at,
+                    "description_html": event.description_html,
+                }
                 summary.created.append(f"{event.subject} ({uid})")
                 log.info("Created WP event %s for '%s'", wp_id, event.subject)
 
             elif entry.get("content_hash") != new_hash:
                 tec.update_event(entry["wp_event_id"], event)
                 entry["content_hash"] = new_hash    # entry is a reference
+                entry["ends_at"] = ends_at
                 summary.updated.append(f"{event.subject} ({uid})")
                 log.info("Updated WP event %s for '%s'", entry["wp_event_id"], event.subject)
 
-            # else: unchanged, nothing to do
+            else:
+                # Unchanged; just backfill ends_at for older mapping entries.
+                entry["ends_at"] = ends_at
 
         except Exception as exc:
             log.exception("Failed to sync event '%s' (%s)", event.subject, uid)
             summary.failed.append(f"{event.subject} ({uid}): {exc}")
 
-    # --- Delete: mapping entries with no corresponding Outlook event ---
+    # --- Delete: mapping entries with no corresponding Outlook event (that are not over yet) ---
+    now = datetime.now(LOCAL_TZ)
     for uid in list(mapping.keys()):
         if uid in outlook_events_by_uid:
             continue
         entry = mapping[uid]
         try:
+            ends_at = entry.get("ends_at")
+            if not ends_at:
+                log.warning(
+                    "WP event %s (%s) is missing from Outlook but has no stored end time; "
+                    "keeping it. Check manually whether it should be removed.",
+                    entry["wp_event_id"], uid,
+                )
+                continue
+            if datetime.fromisoformat(ends_at) <= now:
+                log.info("WP event %s is over; keeping it and no longer tracking it.", entry["wp_event_id"])
+                del mapping[uid]
+                continue
+
             tec.delete_event(entry["wp_event_id"])
             summary.deleted.append(f"{uid} (WP id {entry['wp_event_id']})")
             log.info("Deleted WP event %s (Outlook event %s no longer exists)", entry["wp_event_id"], uid)
